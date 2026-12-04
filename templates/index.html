@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Market Notes</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar"><a class="brand" href="{{ url_for('index') }}"><span class="brand-mark">M</span> Market Notes</a><button class="button watchlist-trigger" id="open-watchlist" type="button">Watchlist <span class="count">{{ shares|length }}</span><kbd>Ctrl S</kbd></button></header>
+  <dialog class="watchlist-menu" id="watchlist-menu" aria-labelledby="watchlist-heading">
+    <div class="drawer-heading"><div><p class="eyebrow">YOUR LIST</p><h2 id="watchlist-heading">Watchlist <span class="count">{{ shares|length }}</span></h2></div><button class="drawer-close" id="close-watchlist" type="button" aria-label="Close watchlist">×</button></div>
+    {% if shares %}<nav class="share-list">{% for share in shares %}<div class="share-entry"><a class="share-row {% if selected and selected.id == share.id %}active{% endif %}" href="{{ url_for('index', share=share.id, date=selected_date) }}"><span class="ticker">{{ share.symbol }}</span><span class="share-name">{{ share.name }}</span></a><form class="delete-form" method="post" action="{{ url_for('delete_share', share_id=share.id) }}" onsubmit="return confirm('Delete {{ share.symbol }} and its saved price history?')"><button class="delete-button" type="submit" title="Delete {{ share.symbol }}" aria-label="Delete {{ share.symbol }}">×</button></form></div>{% endfor %}</nav>{% else %}<p class="empty">Add your first share to get started.</p>{% endif %}
+    <form class="add-form" method="post"><p class="eyebrow">ADD A SHARE</p><label for="symbol">Ticker symbol</label><input id="symbol" name="symbol" placeholder="e.g. AAPL or TATAPOWER.NS" maxlength="20" required><label for="name">Display name</label><input id="name" name="name" placeholder="e.g. Apple Inc." maxlength="120" required><button class="button primary" type="submit">Add to watchlist <span>+</span></button></form>
+  </dialog>
+  <main class="shell">
+    <section class="intro"><p class="eyebrow">A CLEARER VIEW OF YOUR WATCHLIST</p><h1>Follow the market.<br><span>Learn from its history.</span></h1><p class="lede">Track shares, explore a TradingView chart, and compare a session with the closest available trading day one year earlier.</p></section>
+    {% with messages = get_flashed_messages(with_categories=true) %}{% if messages %}<div class="messages">{% for category, message in messages %}<p class="message {{ category }}">{{ message }}</p>{% endfor %}</div>{% endif %}{% endwith %}
+    <div class="layout">
+      <section class="content">
+      {% if selected %}<div class="panel chart-panel"><div class="chart-header"><div><p class="eyebrow">PRICE CHART</p><h2>{{ selected.name }} <span class="muted">· {{ selected.symbol }}</span></h2></div><div class="chart-actions"><form class="date-form" method="get"><input type="hidden" name="share" value="{{ selected.id }}"><label for="date">Compare session</label><input id="date" name="date" type="date" value="{{ selected_date }}" max="{{ today }}"><button class="button secondary">Update</button></form><a class="button compare-today" href="{{ url_for('index', share=selected.id, date=today) }}">Compare today's price with last year</a></div></div>
+        <div class="tradingview-widget-container"><div id="tradingview_chart"></div><div class="tradingview-widget-copyright">Interactive chart by <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a></div></div>
+        {% if result %}<div class="comparison"><div class="comparison-title"><div><p class="eyebrow">YEAR OVER YEAR</p><h3>One year, side by side</h3></div><span class="data-note">Adjusted close · USD or exchange currency</span></div><div class="metrics"><div class="metric"><span class="metric-label">Selected session</span><strong>{{ result.current_close|round(2) }}</strong><span class="metric-date">{{ result.current_date.strftime('%b %d, %Y') }}</span></div><div class="metric"><span class="metric-label">Closest session a year earlier</span>{% if result.previous_close is not none %}<strong>{{ result.previous_close|round(2) }}</strong><span class="metric-date">{{ result.previous_date.strftime('%b %d, %Y') }}</span>{% else %}<strong class="unavailable">Not available</strong><span class="metric-date">No stored or fetched session found</span>{% endif %}</div>{% if result.previous_close is not none %}{% set change = result.current_close - result.previous_close %}{% set change_pct = (change / result.previous_close * 100) if result.previous_close else 0 %}<div class="metric change-metric"><span class="metric-label">Price change</span><strong class="{% if change >= 0 %}positive{% else %}negative{% endif %}">{% if change >= 0 %}+{% endif %}{{ change|round(2) }}</strong><span class="metric-date {% if change >= 0 %}positive{% else %}negative{% endif %}">{% if change_pct >= 0 %}+{% endif %}{{ change_pct|round(2) }}% over the year</span></div>{% endif %}</div><p class="footnote">For market research and learning only. Prices come from Yahoo Finance and may be delayed or adjusted. This comparison does not include dividends or fees.</p></div>{% endif %}</div>
+      {% else %}<div class="panel welcome"><span class="welcome-icon">↗</span><p class="eyebrow">READY WHEN YOU ARE</p><h2>Your watchlist starts here.</h2><p>Add a ticker on the left to open its chart and compare historical prices.</p></div>{% endif %}
+      <div class="panel explainer"><span class="info-icon">i</span><p><strong>How the comparison works</strong><br>Pick a date to compare its closing price with the closest trading session on or before the same calendar date one year earlier. Weekends and market holidays are handled automatically.</p></div>
+      </section>
+    </div>
+    <footer>Prices are informational only and are not investment advice.</footer>
+  </main>
+  {% if selected %}<script src="https://s3.tradingview.com/tv.js"></script><script>
+    window.addEventListener('load', function () {
+      if (window.TradingView) new TradingView.widget({"autosize": true, "symbol": {{ chart_symbol|tojson }}, "interval": "D", "timezone": "Etc/UTC", "theme": "light", "style": "1", "locale": "en", "toolbar_bg": "#f1f3f6", "enable_publishing": false, "allow_symbol_change": true, "container_id": "tradingview_chart", "hide_side_toolbar": false, "overrides": {"mainSeriesProperties.candleStyle.upColor": "#168258", "mainSeriesProperties.candleStyle.borderUpColor": "#168258", "mainSeriesProperties.candleStyle.wickUpColor": "#168258", "mainSeriesProperties.candleStyle.downColor": "#dc4c4c", "mainSeriesProperties.candleStyle.borderDownColor": "#dc4c4c", "mainSeriesProperties.candleStyle.wickDownColor": "#dc4c4c"}});
+    });
+  </script>{% endif %}
+  <script>
+    const watchlistMenu = document.getElementById('watchlist-menu');
+    document.getElementById('open-watchlist').addEventListener('click', () => watchlistMenu.showModal());
+    document.getElementById('close-watchlist').addEventListener('click', () => watchlistMenu.close());
+    document.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        if (watchlistMenu.open) watchlistMenu.close();
+        else watchlistMenu.showModal();
+      }
+    });
+  </script>
+</body>
+</html>
