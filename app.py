@@ -35,21 +35,31 @@ class DailyPrice(db.Model):
     __table_args__ = (db.UniqueConstraint("share_id", "price_date", name="uq_share_price_date"),)
 
 
+class PriceHistorySync(db.Model):
+    share_id = db.Column(db.Integer, db.ForeignKey("share.id", ondelete="CASCADE"), primary_key=True)
+    fetched_through = db.Column(db.Date, nullable=False)
+    yahoo_symbol = db.Column(db.String(30), nullable=False)
+
+
 class YahooNoHistoryError(ValueError):
     pass
 
 
-def fetch_yahoo_prices(symbol: str, center_date: date) -> dict[date, float]:
-    """Fetch a short daily-price window around one date from Yahoo's chart JSON."""
-    start_day = center_date - timedelta(days=10)
-    end_day = center_date + timedelta(days=2)  # Yahoo's period2 is exclusive.
-    params = urlencode({
-        "period1": int(datetime.combine(start_day, time.min, timezone.utc).timestamp()),
-        "period2": int(datetime.combine(end_day, time.min, timezone.utc).timestamp()),
+def fetch_yahoo_prices(symbol: str, center_date: date, max_history: bool = False) -> dict[date, float]:
+    """Fetch daily closes up to a date; optionally fetch the ticker's full history."""
+    start_day = date.min if max_history else center_date - timedelta(days=10)
+    params = {
         "interval": "1d",
         "events": "history",
         "includeAdjustedClose": "true",
-    })
+    }
+    if max_history:
+        params["range"] = "max"
+    else:
+        end_day = center_date + timedelta(days=2)  # Yahoo's period2 is exclusive.
+        params["period1"] = int(datetime.combine(start_day, time.min, timezone.utc).timestamp())
+        params["period2"] = int(datetime.combine(end_day, time.min, timezone.utc).timestamp())
+    params = urlencode(params)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?{params}"
     req = Request(url, headers={"User-Agent": "Mozilla/5.0 MarketNotes/1.0"})
     try:
@@ -107,48 +117,29 @@ def yahoo_symbol_candidates(symbol: str) -> list[str]:
 
 
 def fetch_and_store(share: Share, target_date: date) -> dict:
-    """Fetch both comparison dates and store adjusted daily closes locally."""
-    try:
-        previous_year_date = target_date.replace(year=target_date.year - 1)
-    except ValueError:  # February 29 has no matching date in the previous year.
-        previous_year_date = target_date.replace(year=target_date.year - 1, day=28)
-
-    current_prices = {}
-    previous_prices = {}
-    yahoo_symbol = None
-    fallback_symbol = None
-    fallback_current_prices = {}
+    """Fetch full available history, cache it, and build all horizon comparisons."""
+    chosen_symbol = None
+    chosen_prices = {}
+    chosen_comparison = None
+    best_score = -1
     last_yahoo_error = None
     for candidate in yahoo_symbol_candidates(share.symbol):
         try:
-            candidate_current_prices = fetch_yahoo_prices(candidate, target_date)
+            prices = fetch_yahoo_prices(candidate, target_date, max_history=True)
         except YahooNoHistoryError as exc:
             last_yahoo_error = str(exc)
             continue
-        if not candidate_current_prices:
+        comparison = comparison_from_prices(prices, target_date)
+        if comparison is None:
             continue
-
-        # Keep a usable current quote as a fallback, but prefer a ticker that
-        # also has the prior-year window. Bare Indian symbols can resolve to a
-        # different or shorter Yahoo series than their .BO/.NS listings.
-        if fallback_symbol is None:
-            fallback_symbol = candidate
-            fallback_current_prices = candidate_current_prices
-        try:
-            candidate_previous_prices = fetch_yahoo_prices(candidate, previous_year_date)
-        except YahooNoHistoryError as exc:
-            last_yahoo_error = str(exc)
-            candidate_previous_prices = {}
-        if candidate_previous_prices:
-            yahoo_symbol = candidate
-            current_prices = candidate_current_prices
-            previous_prices = candidate_previous_prices
+        score = sum(value is not None for value in comparison["periods"].values())
+        if score > best_score:
+            chosen_symbol, chosen_prices, chosen_comparison = candidate, prices, comparison
+            best_score = score
+        if score == 6:  # All five anniversary periods plus Max.
             break
 
-    if yahoo_symbol is None and fallback_symbol is not None:
-        yahoo_symbol = fallback_symbol
-        current_prices = fallback_current_prices
-    if yahoo_symbol is None:
+    if chosen_symbol is None:
         if not share.symbol.endswith((".NS", ".BO")) and not share.symbol.startswith("^"):
             raise ValueError(
                 f"No Yahoo Finance history found for {share.symbol}. For an Indian share, try "
@@ -156,35 +147,93 @@ def fetch_and_store(share: Share, target_date: date) -> dict:
             )
         raise ValueError(f"No price history found for {share.symbol}: {last_yahoo_error or 'unknown ticker'}")
 
-    normalized = {**previous_prices, **current_prices}
+    sync = db.session.get(PriceHistorySync, share.id)
+    if not sync or sync.yahoo_symbol != chosen_symbol:
+        # Remove any earlier rows saved from a different ticker resolution.
+        DailyPrice.query.filter_by(share_id=share.id).delete(synchronize_session=False)
+        sync = PriceHistorySync(share_id=share.id, fetched_through=target_date, yahoo_symbol=chosen_symbol)
+        db.session.add(sync)
+    else:
+        sync.fetched_through = max(sync.fetched_through, target_date)
 
-    for price_day, close in normalized.items():
-        record = DailyPrice.query.filter_by(share_id=share.id, price_date=price_day).first()
+    existing_rows = DailyPrice.query.filter_by(share_id=share.id).all()
+    rows_by_date = {record.price_date: record for record in existing_rows}
+    for price_day, close in chosen_prices.items():
+        record = rows_by_date.get(price_day)
         if record:
             record.close = close
         else:
             db.session.add(DailyPrice(share_id=share.id, price_date=price_day, close=close))
-    db.session.flush()
-
-    current = max((day for day in normalized if day <= target_date), default=None)
-    prior = max((day for day in normalized if day <= previous_year_date), default=None)
-    if current is None:
-        raise ValueError(f"No trading session found on or before {target_date.isoformat()}.")
-    if prior is None:
-        prior = DailyPrice.query.filter(
-            DailyPrice.share_id == share.id,
-            DailyPrice.price_date <= previous_year_date,
-        ).order_by(DailyPrice.price_date.desc()).with_entities(DailyPrice.price_date).first()
-        prior = prior[0] if prior else None
     db.session.commit()
+    return chosen_comparison
 
-    prior_row = DailyPrice.query.filter_by(share_id=share.id, price_date=prior).first() if prior else None
+
+def anniversary(target_date: date, years: int) -> date:
+    try:
+        return target_date.replace(year=target_date.year - years)
+    except ValueError:  # February 29 has no matching date in a non-leap year.
+        return target_date.replace(year=target_date.year - years, day=28)
+
+
+def comparison_from_prices(prices: dict[date, float], target_date: date) -> dict | None:
+    """Build 1Y through 5Y and Max changes from a date-to-close history map."""
+    available = {day: close for day, close in prices.items() if day <= target_date}
+    current_date = max(
+        (day for day in available if day >= target_date - timedelta(days=10)),
+        default=None,
+    )
+    if current_date is None:
+        return None
+    periods = {}
+    for years in range(1, 6):
+        anchor = anniversary(target_date, years)
+        period_date = max(
+            (day for day in available if anchor - timedelta(days=10) <= day <= anchor),
+            default=None,
+        )
+        periods[f"{years}Y"] = (
+            {"date": period_date, "close": available[period_date]} if period_date else None
+        )
+    oldest_date = min(available)
+    periods["Max"] = (
+        {"date": oldest_date, "close": available[oldest_date]}
+        if oldest_date < current_date else None
+    )
+
+    current_close = available[current_date]
+    changes = {}
+    for label, baseline in periods.items():
+        if baseline is None:
+            changes[label] = None
+            continue
+        difference = current_close - baseline["close"]
+        changes[label] = {
+            "date": baseline["date"],
+            "close": baseline["close"],
+            "difference": difference,
+            "percent": difference / baseline["close"] * 100 if baseline["close"] else 0,
+        }
+    one_year = periods["1Y"]
     return {
-        "current_date": current,
-        "current_close": normalized[current],
-        "previous_date": prior,
-        "previous_close": prior_row.close if prior_row else None,
+        "current_date": current_date,
+        "current_close": current_close,
+        "previous_date": one_year["date"] if one_year else None,
+        "previous_close": one_year["close"] if one_year else None,
+        "periods": periods,
+        "period_changes": changes,
     }
+
+
+def cached_comparison(share: Share, target_date: date) -> dict | None:
+    """Build comparisons from full history only when the cache covers the date."""
+    sync = db.session.get(PriceHistorySync, share.id)
+    if not sync or sync.fetched_through < target_date:
+        return None
+    rows = DailyPrice.query.filter(
+        DailyPrice.share_id == share.id,
+        DailyPrice.price_date <= target_date,
+    ).all()
+    return comparison_from_prices({row.price_date: row.close for row in rows}, target_date)
 
 
 def tradingview_symbol(symbol: str) -> str:
@@ -226,7 +275,7 @@ def index():
             if chosen_date > date.today():
                 raise ValueError("Choose today or an earlier date.")
             selected_date = chosen_date.isoformat()
-            result = fetch_and_store(selected, chosen_date)
+            result = cached_comparison(selected, chosen_date) or fetch_and_store(selected, chosen_date)
         except (ValueError, KeyError) as exc:
             db.session.rollback()
             flash(str(exc), "error")
@@ -235,15 +284,36 @@ def index():
             db.session.rollback()
             flash("Could not fetch prices right now. Check the ticker and try again.", "error")
 
+    try:
+        comparison_date = date.fromisoformat(selected_date)
+    except ValueError:
+        comparison_date = date.today()
+        selected_date = comparison_date.isoformat()
+    watchlist_comparisons = {}
+    for share in shares:
+        if selected and share.id == selected.id and result:
+            watchlist_comparisons[share.id] = result
+            continue
+        cached = cached_comparison(share, comparison_date)
+        if cached:
+            watchlist_comparisons[share.id] = cached
+            continue
+        try:
+            watchlist_comparisons[share.id] = fetch_and_store(share, comparison_date)
+        except Exception:
+            db.session.rollback()
+
     chart_symbol = tradingview_symbol(selected.symbol) if selected else None
     return render_template("index.html", shares=shares, selected=selected, result=result,
                            chart_symbol=chart_symbol,
+                           watchlist_comparisons=watchlist_comparisons,
                            selected_date=selected_date, today=date.today().isoformat())
 
 
 @app.post("/shares/<int:share_id>/delete")
 def delete_share(share_id):
     share = db.get_or_404(Share, share_id)
+    PriceHistorySync.query.filter_by(share_id=share_id).delete(synchronize_session=False)
     db.session.delete(share)
     db.session.commit()
     flash(f"{share.symbol} was removed.", "success")
